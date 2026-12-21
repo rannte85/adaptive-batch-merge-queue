@@ -1,5 +1,6 @@
 # adaptive-batch-merge-queue
 
+[![CI](https://github.com/rannte85/adaptive-batch-merge-queue/actions/workflows/ci.yml/badge.svg)](https://github.com/rannte85/adaptive-batch-merge-queue/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](./package.json)
 [![Zero Runtime Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](./package.json)
@@ -48,7 +49,14 @@ flowchart TD
 
 ## Quickstart & CLI Usage
 
+### Install from GitHub or Run Locally
+
 ```bash
+# Install directly into any repository via Git URL (auto-builds dist/ via prepare)
+npm install --save-dev github:rannte85/adaptive-batch-merge-queue
+./node_modules/.bin/mq --help
+
+# Or clone and verify locally
 npm install
 npm run typecheck
 npm test

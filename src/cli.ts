@@ -189,9 +189,19 @@ function resolveGitHubToken(allowGhCli: boolean): string {
   );
 }
 
+function resolvePackageVersion(): string {
+  try {
+    const raw = readFileSync(new URL("../package.json", import.meta.url), "utf8");
+    const parsed = JSON.parse(raw) as { version?: string };
+    return parsed.version ?? "0.2.2";
+  } catch {
+    return "0.2.2";
+  }
+}
+
 function printHelp(): void {
   console.log(`
-adaptive-batch-merge-queue (mq) v0.2.1
+adaptive-batch-merge-queue (mq) v${resolvePackageVersion()}
 
 Usage:
   mq tick   --repo <owner/repo> [options]
@@ -544,11 +554,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 }
 
 const isDirectExecution =
-  process.argv[1] !== undefined &&
-  (process.argv[1].endsWith("/cli.js") ||
-    process.argv[1].endsWith("/cli.ts") ||
-    process.argv[1].endsWith("/mq.js") ||
-    process.argv[1].endsWith("/mq"));
+  process.argv[1] !== undefined && /[/\\]cli\.(?:js|ts)$/.test(process.argv[1]);
 
 if (isDirectExecution) {
   runCli(process.argv.slice(2))

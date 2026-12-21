@@ -1,6 +1,6 @@
 {
   "name": "adaptive-batch-merge-queue",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Adaptive batch bisection merge queue with identical-tree CI reuse, SQLite persistence, and GitHub standalone/hybrid merge_group support",
   "type": "module",
   "main": "./dist/index.js",
@@ -18,10 +18,26 @@
     "bin",
     "dist",
     "README.md",
-    "LICENSE",
-    "docs"
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rannte85/adaptive-batch-merge-queue.git"
+  },
+  "homepage": "https://github.com/rannte85/adaptive-batch-merge-queue#readme",
+  "bugs": {
+    "url": "https://github.com/rannte85/adaptive-batch-merge-queue/issues"
+  },
+  "keywords": [
+    "merge-queue",
+    "github-actions",
+    "bisection",
+    "ci-optimization",
+    "typescript",
+    "zero-dependencies"
   ],
   "scripts": {
+    "prepare": "npm run build",
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
