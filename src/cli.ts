@@ -204,7 +204,7 @@ Options:
   --mode <standalone|hybrid> Merge mode override
   --strategy <name>          Standalone merge strategy: squash_with_check_mirror | fast_forward_train
   --merge-method <method>    PR merge method: squash | merge | rebase (default: squash)
-  --approval <policy>        Approval policy: standard | human_only
+  --approval <policy>        Approval policy: standard | human_only | checks_only
   --required-checks <csv>    Comma-separated required check names (use "" for all present checks)
   --label <label>            Only ingest open PRs carrying this opt-in label (e.g. mq:ready)
   --env-fingerprint <value>  Environment / lockfile fingerprint (default: default-env)
@@ -317,7 +317,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     ...fileConfig,
     ...(opts.branch ? { targetBranch: opts.branch } : {}),
     ...(opts.mode === "standalone" || opts.mode === "hybrid" ? { mergeMode: opts.mode } : {}),
-    ...(opts.approval === "standard" || opts.approval === "human_only"
+    ...(opts.approval === "standard" ||
+    opts.approval === "human_only" ||
+    opts.approval === "checks_only"
       ? { approvalPolicy: opts.approval }
       : {}),
     ...(requiredChecksOverride !== undefined ? { requiredCheckNames: requiredChecksOverride } : {}),

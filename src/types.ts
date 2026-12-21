@@ -27,7 +27,7 @@ export interface QueueConfig {
   maxBatchSize: number;
   minBatchSize: number;
   mergeMode: "standalone" | "hybrid";
-  approvalPolicy: "standard" | "human_only";
+  approvalPolicy: "standard" | "human_only" | "checks_only";
   maxRetriesPerPr: number;
   flakyRetryLimit: number;
   treeCacheTtlMs: number;

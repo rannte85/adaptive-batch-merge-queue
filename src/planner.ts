@@ -26,6 +26,7 @@ export function evaluateReadiness(
   if (config.approvalPolicy === "standard" && !pr.humanApproved && !pr.botApproved) {
     return { ready: false, reason: "approval_required" };
   }
+  // approvalPolicy === "checks_only" relies on requiredChecksPassed (and optional --label gate) for solo-owner repos where GitHub blocks self-approval
   return { ready: true };
 }
 

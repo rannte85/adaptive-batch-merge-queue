@@ -51,6 +51,11 @@ describe("planner", () => {
     expect(evaluateReadiness(botApprovedOnly, standardCfg)).toEqual({
       ready: true,
     });
+    const checksOnlyCfg = createQueueConfig({ approvalPolicy: "checks_only" });
+    const selfAuthoredNoReview = makePr("pr-solo", 5, { humanApproved: false, botApproved: false });
+    expect(evaluateReadiness(selfAuthoredNoReview, checksOnlyCfg)).toEqual({
+      ready: true,
+    });
   });
 
   it("rejects merge conflicts and unverified required checks", () => {
