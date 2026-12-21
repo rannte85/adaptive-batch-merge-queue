@@ -20,6 +20,8 @@ export type BatchStatus =
 
 export type CiStatus = "passed" | "failed" | "cancelled" | "flaky";
 
+export type StandaloneMergeStrategy = "squash_with_check_mirror" | "fast_forward_train";
+
 export interface QueueConfig {
   targetBranch: string;
   maxBatchSize: number;
@@ -142,6 +144,36 @@ export interface LockRecord {
   prId: string;
   owner: string;
   expiresAt: number;
+}
+
+export interface PersistedBisectionUnit {
+  id: string;
+  prIds: string[];
+  parentBatchId: string;
+  parentPrIds: string[];
+  parentBaseSha: string;
+  parentFailedChecks: string[];
+  siblingRightUnitId?: string | undefined;
+  attempt?: number | undefined;
+}
+
+export interface PersistedBatchBisectMeta {
+  parentBatchId: string;
+  parentPrIds: string[];
+  parentBaseSha: string;
+  parentFailedChecks: string[];
+  leftPrIds: string[];
+  rightUnitId?: string | undefined;
+}
+
+export interface EngineRuntimeSnapshot {
+  batchSeq: number;
+  bisectUnitSeq: number;
+  bisectionQueue: PersistedBisectionUnit[];
+  batchToBisectMeta: Record<string, PersistedBatchBisectMeta>;
+  metrics: QueueMetrics;
+  autoRecoveryCandidates: string[];
+  humanEscalatedHistory: string[];
 }
 
 export type IncomingEvent =

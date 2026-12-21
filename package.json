@@ -1,10 +1,13 @@
 {
   "name": "adaptive-batch-merge-queue",
-  "version": "0.1.0",
-  "description": "Adaptive batch bisection merge queue with identical-tree CI reuse and GitHub Enterprise merge_group hybrid support",
+  "version": "0.2.0",
+  "description": "Adaptive batch bisection merge queue with identical-tree CI reuse, SQLite persistence, and GitHub standalone/hybrid merge_group support",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "mq": "./bin/mq.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -12,25 +15,28 @@
     }
   },
   "files": [
+    "bin",
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.check.json --noEmit",
-    "demo": "tsx examples/demo-simulation.ts"
+    "demo": "tsx examples/demo-simulation.ts",
+    "mq": "tsx src/cli.ts"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.5.0"
   },
   "license": "MIT",
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "tsx": "^4.19.0",
-    "typescript": "^5.6.0",
-    "vitest": "^2.1.0"
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.0",
+    "vitest": "^5.1.2"
   }
 }

@@ -17,14 +17,40 @@ export function createInitialMetrics(): QueueMetrics {
   };
 }
 
+export interface PersistedMetricsState {
+  metrics: QueueMetrics;
+  autoRecoveryCandidates: string[];
+  humanEscalatedHistory: string[];
+}
+
 /**
  * Maintains honest operational metrics where automated recovery (`autoRecoveredCount`)
  * is strictly disjoint from human escalations (`humanInterventionCount`).
  */
 export class MetricsTracker {
-  private readonly counters: QueueMetrics = createInitialMetrics();
+  private counters: QueueMetrics = createInitialMetrics();
   private readonly autoRecoveryCandidates = new Set<string>();
   private readonly humanEscalatedHistory = new Set<string>();
+
+  public hydrate(state: PersistedMetricsState): void {
+    this.counters = { ...state.metrics };
+    this.autoRecoveryCandidates.clear();
+    for (const id of state.autoRecoveryCandidates) {
+      this.autoRecoveryCandidates.add(id);
+    }
+    this.humanEscalatedHistory.clear();
+    for (const id of state.humanEscalatedHistory) {
+      this.humanEscalatedHistory.add(id);
+    }
+  }
+
+  public exportState(): PersistedMetricsState {
+    return {
+      metrics: { ...this.counters },
+      autoRecoveryCandidates: [...this.autoRecoveryCandidates],
+      humanEscalatedHistory: [...this.humanEscalatedHistory],
+    };
+  }
 
   public recordEnqueued(): void {
     this.counters.enqueuedTotal += 1;

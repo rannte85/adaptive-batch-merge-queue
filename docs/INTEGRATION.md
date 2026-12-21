@@ -1,29 +1,62 @@
-# Integration Guide: GitHub Apps, Branch Rulesets & AI Coding Agents
+# Integration Guide: GitHub Apps, Branch Protection SHA Alignment & AI Coding Agents
 
-This guide covers production deployment of `adaptive-batch-merge-queue` with **GitHub / GitHub Enterprise** and existing AI coding agents (**Claude Code**, **Codex**, **Antigravity**, or custom task orchestrators) using least-privilege credentials.
+This guide covers production deployment of `adaptive-batch-merge-queue` (`v0.2+`) across **GitHub Enterprise Organization repositories** (`hybrid` or `standalone`) and **User / non-Enterprise repositories** (`standalone`), alongside AI coding agents (**Claude Code**, **Codex**, **Antigravity**, or custom task orchestrators).
 
 ---
 
 ## 1. Two-Role GitHub App Architecture (No "God Tokens")
 
-Never run the merge queue or repair agents with a personal access token (classic PAT) or a single over-privileged token. Split responsibilities across **two distinct GitHub Apps**:
+Never run the merge queue or repair workers under a single all-powerful classic PAT. Separate permissions across **two dedicated GitHub Apps**:
 
 | GitHub App / Role | Repository Permissions (Least Privilege) | Subscribed Webhook Events | Responsibility Boundary |
 | :--- | :--- | :--- | :--- |
-| **1. Queue Engine App**<br/>*(Merge-Queue Runtime)* | • `Contents`: **Read & write** *(ephemeral `mq/*` batch branches & standalone merge)*<br/>• `Pull requests`: **Read & write** *(read PR metadata, GraphQL `enqueuePullRequest`, status comments)*<br/>• `Checks`: **Read-only** *(verify required check suites)*<br/>• `Actions`: **Read & write** *(trigger & cancel stale batch CI runs)*<br/>• `Metadata`: **Read-only** | `pull_request`<br/>`pull_request_review`<br/>`check_suite`<br/>`check_run`<br/>`workflow_run`<br/>`merge_group` | Evaluates readiness, builds ephemeral integration branches, bisects failures, cancels stale CI, and enqueues verified PRs into GitHub Native Merge Queue. |
-| **2. Repair / Agent App**<br/>*(Optional — AI Repair Workers)* | • `Contents`: **Read & write** *(feature `headBranch` pushes ONLY — blocked from `main` via Ruleset)*<br/>• `Pull requests`: **Read & write** *(push repair commits & post diagnosis notes)*<br/>• `Issues`: **Read & write** *(update labels / escalation threads)*<br/>• `Metadata`: **Read-only** | `issues`<br/>`issue_comment`<br/>`pull_request` | Checks out quarantined PR feature branches, fixes failing checks, and pushes new commits. **Cannot approve PRs, bypass rulesets, or merge.** |
-
-### Step-by-Step GitHub App Setup
-
-1. Navigate to **GitHub Organization Settings → Developer settings → GitHub Apps → New GitHub App**.
-2. Create the **Queue Engine App** with the permissions and webhook events listed in Row 1 above, and configure a strong random **Webhook Secret**.
-3. Create the **Repair / Agent App** (if using automated repair) with the permissions in Row 2 above. Do **not** grant `Administration` or Ruleset bypass permissions to either App in `hybrid` mode.
-4. Install both Apps only on the target repositories that opt into the queue.
-5. Mint short-lived installation tokens on demand (`POST /app/installations/{installation_id}/access_tokens`) via `FetchGitHubClient({ getInstallationToken })`.
+| **1. Queue Engine App**<br/>*(Merge-Queue Runtime)* | • `Contents`: **Read & write** *(ephemeral `mq/*` batch branches, fast-forward or PR merge)*<br/>• `Pull requests`: **Read & write** *(read PRs/reviews, `PUT /pulls/{n}/merge`, `update-branch`, GraphQL `enqueuePullRequest`)*<br/>• `Checks`: **Read & write** *(read check suites + mirror verified batch Check Runs onto PR `head.sha` in `standalone` mode; Read-only suffices if only using `hybrid`)*<br/>• `Commit statuses`: **Read & write** *(optional fallback when mirroring classic status contexts)*<br/>• `Actions`: **Read & write** *(trigger & cancel stale batch CI runs)*<br/>• `Metadata`: **Read-only** | `pull_request`<br/>`pull_request_review`<br/>`check_suite`<br/>`check_run`<br/>`workflow_run`<br/>`merge_group` | Evaluates readiness, assembles `mq/tmp-batch-*` branches, bisects failures, mirrors verified batch check runs, and lands verified PRs. |
+| **2. Repair / Agent App**<br/>*(Optional — AI Repair Workers)* | • `Contents`: **Read & write** *(feature `headBranch` pushes ONLY — blocked from `main` via Ruleset)*<br/>• `Pull requests`: **Read & write** *(push repair commits & post diagnosis notes)*<br/>• `Issues`: **Read & write** *(manage `mq:quarantined` labels / escalation comments)*<br/>• `Metadata`: **Read-only** | `issues`<br/>`issue_comment`<br/>`pull_request` | Checks out quarantined PR feature branches, fixes failing checks, and pushes new commits. **Cannot approve PRs, mirror required checks, or merge.** |
 
 ---
 
-## 2. Webhook Event Verification & Mapping
+## 2. Solving the `standalone` Branch-Protection SHA Mismatch (`HTTP 405`)
+
+### Why the Mismatch Happens
+
+When `main` enforces **Required Status Checks** + **`Include administrators` (`enforce_admins: true`)**, GitHub's Pull Request Merge API (`PUT /repos/{owner}/{repo}/pulls/{number}/merge`) checks whether the required status checks are green **on the individual PR's `head.sha`**.
+
+If CI only ran on the combined speculative batch branch `mq/tmp-batch-*` (whose commit SHA is `batchHeadSha != pr.headSha`), calling `PUT /pulls/{number}/merge` directly will be rejected by GitHub with **`HTTP 405 Method Not Allowed (Required status check is expected)`**—and if `Require branches to be up to date before merging` (`strict: true`) is also enabled, merging PR #1 advances `main` and causes PR #2 in the same batch to hit **`HTTP 405 (Head branch is out of date)`**.
+
+`GitHubHybridGitProvider` implements **two production strategies** to solve this cleanly:
+
+### Strategy A: `squash_with_check_mirror` (Default — Preserves Per-PR Squash Commits)
+
+1. **Batch Verification**: `mq/tmp-batch-*` combines `[PR #1, PR #2, ...]` atop `main` and passes `GitHubActionsCiProvider` (or hits an identical-tree `SqliteStateStore` cache entry).
+2. **Check-Run Mirroring onto `pr.headSha`**: Before calling `PUT /pulls/{number}/merge`, `FetchGitHubClient.mirrorChecksToCommit()` posts a completed `"success"` Check Run (`POST /repos/{owner}/{repo}/check-runs`) for each `requiredCheckNames` entry onto `pr.headSha`, recording the exact `batchId`, `integrationBranch`, and `combinedTreeSha` in the check output summary.
+   - *Important*: In GitHub's Branch Protection / Ruleset UI for `main`, configure each required check's expected source to **Queue Engine App** (or **"Any source"**) so mirrored check runs satisfy the gate when per-PR heavy CI is skipped.
+   - If running with a fine-grained token that receives `403` on `POST /check-runs`, `FetchGitHubClient` automatically falls back to `POST /repos/{owner}/{repo}/statuses/{sha}` (`fallbackToCommitStatusOnCheckMirror403: true`).
+3. **Automatic `strict: true` (`405`) Recovery**: When `strict: true` rejects PR #2+ after PR #1 advances `main`, `GitHubHybridGitProvider` automatically calls `PUT /pulls/{number}/update-branch`, mirrors the verified batch check onto the newly rebased/updated `head.sha` (whose combined tree with PR #1 was already verified in `mq/tmp-batch-*`), and completes the Squash merge.
+
+### Strategy B: `fast_forward_train` (Zero Check Mirroring — Single Atomic Ref Fast-Forward)
+
+1. Enable CI workflows on `mq/**` branches (`on: push: branches: [main, "mq/**"]`).
+2. `mq/tmp-batch-*` merges each verified PR atop `main`'s exact `baseSha`, producing tip commit `batchHeadSha` where **authentic GitHub Actions Check Runs** execute directly on `batchHeadSha`.
+3. `GitHubHybridGitProvider` (`standaloneMergeStrategy: "fast_forward_train"`) calls:
+   ```http
+   PATCH /repos/{owner}/{repo}/git/refs/heads/main
+   { "sha": "<batchHeadSha>", "force": false }
+   ```
+4. Because `batchHeadSha` is a fast-forward descendant of `main` (`force: false` prevents non-fast-forward overwrites if `main` moved) and already carries authentic green Check Runs, GitHub atomically advances `main` and marks **all constituent PRs as `Merged`** in one step.
+   - *Note*: `fast_forward_train` produces merge commits on `main` (incompatible with `Require linear history`) and requires granting the **Queue Engine App** permission to push fast-forward merges to `main` in your Ruleset. Use `squash_with_check_mirror` if your repository mandates linear Squash history.
+
+---
+
+## 3. Coexisting with Existing Autonomous Pipelines (Opt-In `--label mq:ready`)
+
+If an existing orchestrator already creates and monitors PRs on the same repository, prevent dual-merge races by separating duties:
+
+1. **Orchestrator**: Creates PR, runs initial review/preflight, and instead of calling `gh pr merge`, applies label **`mq:ready`** (plus optional `mq:priority-high`).
+2. **Merge Queue (`mq tick --label mq:ready`)**: Only ingests PRs carrying `mq:ready`, batches them onto `mq/tmp-batch-*` (dramatically cutting self-hosted runner queue time when 1–2 runners serve multiple concurrent PRs), bisects any cross-PR breakage, and performs the sole authoritative merge onto `main`.
+
+---
+
+## 4. Webhook Signature Verification & Event Mapping
 
 Always verify GitHub's `X-Hub-Signature-256` header using constant-time HMAC comparison before forwarding events into `QueueEngine.onEvent()`:
 
@@ -40,136 +73,26 @@ export function verifyGitHubWebhook(rawBody: Buffer, signatureHeader: string | u
 }
 ```
 
-| GitHub Webhook Payload | `QueueEngine` Call |
-| :--- | :--- |
-| `check_suite.completed` (`conclusion === "success"`) | `engine.onEvent({ type: "ci_pass", prId, headSha, treeSha })` |
-| `pull_request_review.submitted` (`state === "approved"`) | `engine.onEvent({ type: "review_approved", prId, isHuman: review.user.type === "User" })` |
-| `pull_request_review.dismissed` / `changes_requested` | `engine.onEvent({ type: "review_revoked", prId, isHuman: review.user.type === "User" })` |
-| `pull_request.synchronize` | `engine.onEvent({ type: "pr_updated", prId, headSha, treeSha })` |
-| `push` on `refs/heads/main` | `engine.onEvent({ type: "base_updated", targetBranch: "main", newBaseSha })` |
-| `pull_request.closed` (`merged === true`, in `hybrid` mode) | `engine.confirmNativeMerge(prId)` |
-| `merge_group.destroyed` (`reason === "ci_failure"` / evicted) | `engine.evictFromNativeMerge(prId, reason, true)` |
+---
+
+## 5. Mandatory `main` Ruleset & `human_only` Checklist
+
+For customer-facing repositories (`approvalPolicy: "human_only"`):
+
+- [x] **Require a pull request before merging** (block direct feature pushes).
+- [x] **Require review from Code Owners** (`1+` human reviewer; exclude all bots/Apps from approval bypass).
+- [x] **Dismiss stale pull request approvals when new commits are pushed**.
+- [x] **Require status checks to pass**: protect `ci/merge-group-verify` (and never share that name with `workflow_dispatch` jobs—enforced at startup by `validateCheckNames()`).
+- [x] **Workflow trigger alignment**: ensure CI runs on `mq/**` branches (`standalone`) or `merge_group` (`hybrid`, see [`examples/hybrid-workflow.yml`](../examples/hybrid-workflow.yml)).
 
 ---
 
-## 3. Mandatory `main` Ruleset & `human_only` Checklist
+## 6. Plugging In AI Coding Agents via `RepairDispatcher`
 
-For production and customer-facing repositories (`approvalPolicy: "human_only"`), enforce these repository Ruleset settings on `main`:
+When bisection isolates a broken PR within its retry budget, the PR enters `QUARANTINED` and dispatches a `RepairHandoffPayload` (`schemaVersion: "1.0"`):
 
-- [x] **Require a pull request before merging** (block direct pushes for all users and Apps).
-- [x] **Require review from Code Owners** (`1+` human reviewer from a designated human team; exclude all bot accounts and GitHub Apps from the bypass list).
-- [x] **Dismiss stale pull request approvals when new commits are pushed** (ensures any commit pushed by the Repair App re-verifies human review or policy rules).
-- [x] **Require status checks to pass**: protect **`ci/merge-group-verify`** (and never reuse that job name on `workflow_dispatch` diagnostic jobs—enforced at startup by `validateCheckNames()`).
-- [x] **Require merge queue** *(for `mergeMode: "hybrid"`)*: enable `merge_group` webhook triggers and pair with [`examples/hybrid-workflow.yml`](../examples/hybrid-workflow.yml) for instant identical-tree cache hits.
+1. **Pattern 1 — GitHub Label + PR Comment (`mq:quarantined`)**: Zero extra infra; watching **Claude Code**, **Codex**, or **Antigravity** workflows read the JSON block, push a fix to `headBranch`, and trigger `pr_updated`.
+2. **Pattern 2 — HMAC-Signed HTTP Webhook (`WebhookRepairDispatcher`)**: Sends `POST` signed with `X-MQ-Signature-256` (`sha256=<hex>`) to your task manager.
+3. **Pattern 3 — Local CLI Command Runner (`stdin` JSON)**: Spawns `claude -p` or `codex exec` inside an isolated worktree checked out to `payload.headBranch`.
 
----
-
-## 4. Plugging In AI Coding Agents via `RepairDispatcher`
-
-Core never embeds vendor LLM SDKs. When adaptive bisection isolates a single broken PR within its retry budget (`retryCount <= maxRetriesPerPr`), the PR transitions to `QUARANTINED` and emits a standardized **`RepairHandoffPayload`**:
-
-```json
-{
-  "schemaVersion": "1.0",
-  "prId": "pr-05",
-  "prNumber": 5,
-  "headBranch": "feat/change-05",
-  "baseSha": "a1b2c3d4e5f6",
-  "failedCheckNames": ["ci/merge-group-verify"],
-  "bisectionParentBatchId": "batch-3",
-  "attempt": 1,
-  "maxRetries": 2,
-  "instructionSummary": "Isolated from batch batch-3; fix failing checks (ci/merge-group-verify) on feat/change-05 only without merging or mutating target branch"
-}
-```
-
-### Pattern 1: GitHub Label + Structured PR Comment (Zero Extra Infrastructure)
-
-Apply label `mq:quarantined` and post the `RepairHandoffPayload` fenced JSON block on the PR. Any watching GitHub Action or agent workflow (**Claude Code**, **Codex**, or **Antigravity**) picks up labeled PRs, pushes a fix commit to `headBranch`, and removes `mq:quarantined`. The resulting `pull_request.synchronize` webhook fires `pr_updated` and re-enters the PR cleanly.
-
-```ts
-import { buildRepairHandoffPayload, type GitProvider, type RepairDispatcher } from "adaptive-batch-merge-queue";
-
-export class LabelCommentRepairDispatcher implements RepairDispatcher {
-  constructor(
-    private readonly git: GitProvider,
-    private readonly postGitHubLabelAndComment: (prNumber: number, label: string, markdown: string) => Promise<void>,
-    private readonly maxRetries: number,
-  ) {}
-
-  public async dispatchRepair(prId: string, _reason: string, failedChecks: string[]): Promise<void> {
-    const pr = await this.git.getPullRequest(prId);
-    const payload = buildRepairHandoffPayload({
-      pr,
-      failedCheckNames: failedChecks,
-      attempt: 1,
-      maxRetries: this.maxRetries,
-    });
-    const body = [
-      "### Merge Queue Quarantine Handoff",
-      "Automated bisection isolated a check failure on this branch.",
-      "```json",
-      JSON.stringify(payload, null, 2),
-      "```",
-    ].join("\n");
-    await this.postGitHubLabelAndComment(pr.number, "mq:quarantined", body);
-  }
-}
-```
-
-### Pattern 2: HMAC-Signed Webhook HTTP Dispatcher (Existing Task Orchestrators)
-
-Use the built-in `WebhookRepairDispatcher`, which signs the JSON payload with `HMAC-SHA256` in the `X-MQ-Signature-256` header (`sha256=<hex>`):
-
-```ts
-import { WebhookRepairDispatcher, buildRepairHandoffPayload } from "adaptive-batch-merge-queue";
-
-const repair = new WebhookRepairDispatcher({
-  webhookUrl: "https://orchestrator.internal.example/api/mq-repair",
-  hmacSecret: process.env.MQ_WEBHOOK_SECRET!,
-  resolvePayloadContext: async (prId, failedChecks) => {
-    const pr = await git.getPullRequest(prId);
-    const state = await store.getState(prId);
-    return buildRepairHandoffPayload({
-      pr,
-      failedCheckNames: failedChecks,
-      attempt: state?.retryCount ?? 1,
-      maxRetries: config.maxRetriesPerPr,
-    });
-  },
-});
-```
-
-### Pattern 3: CLI Command Dispatcher (Local Runners for Claude Code / Codex / Antigravity)
-
-Invoke a local headless agent CLI in an isolated git worktree checked out to `payload.headBranch`, passing `RepairHandoffPayload` over `stdin`:
-
-```ts
-import { spawn } from "node:child_process";
-import type { RepairDispatcher, RepairHandoffPayload } from "adaptive-batch-merge-queue";
-
-export class CliRepairDispatcher implements RepairDispatcher {
-  constructor(
-    private readonly command: string,
-    private readonly args: readonly string[],
-    private readonly buildPayload: (prId: string, failedChecks: string[]) => Promise<RepairHandoffPayload>,
-  ) {}
-
-  public async dispatchRepair(prId: string, _reason: string, failedChecks: string[]): Promise<void> {
-    const payload = await this.buildPayload(prId, failedChecks);
-    await new Promise<void>((resolve, reject) => {
-      // Examples:
-      //   Claude Code: command="claude", args=["-p", "Read RepairHandoffPayload JSON from stdin, fix failing checks on headBranch, run tests, and push to headBranch ONLY."]
-      //   Codex CLI:   command="codex",  args=["exec", "Fix quarantined PR described on stdin; push only to headBranch; never merge."]
-      const child = spawn(this.command, [...this.args], { stdio: ["pipe", "inherit", "inherit"] });
-      child.on("error", reject);
-      child.on("close", (code) =>
-        code === 0 ? resolve() : reject(new Error(`Repair CLI exited with code ${String(code)}`)),
-      );
-      child.stdin.end(JSON.stringify(payload));
-    });
-  }
-}
-```
-
-> **Golden Rule for All AI Repair Agents**: Repair workers MUST push commits exclusively to `payload.headBranch`. They must never merge branches, dismiss reviews, or mutate queue database state directly.
+> **Golden Rule**: Repair agents MUST push commits exclusively to `payload.headBranch` and never merge branches or mutate SQLite queue state directly.

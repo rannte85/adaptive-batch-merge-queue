@@ -3,6 +3,7 @@ import { InMemoryLockManager } from "../lock.js";
 import type {
   Batch,
   CiResult,
+  EngineRuntimeSnapshot,
   PrLifecycleState,
   PrStateRecord,
   PullRequest,
@@ -71,9 +72,6 @@ export class InMemoryGitProvider implements GitProvider {
     this.baseShas.set(targetBranch, baseSha);
   }
 
-  /**
-   * Simulate an integration-time merge conflict for a PR that appeared clean individually.
-   */
   public setIntegrationConflict(prId: string, hasConflict = true): void {
     if (hasConflict) {
       this.integrationConflicts.add(prId);
@@ -82,10 +80,6 @@ export class InMemoryGitProvider implements GitProvider {
     }
   }
 
-  /**
-   * Override the resulting combined tree SHA for `(baseSha, prIds)` to deterministically test
-   * identical-tree CI reuse across rebases or formatting-free cherry-picks.
-   */
   public setCombinedTreeOverride(baseSha: string, prIds: readonly string[], treeSha: string): void {
     this.treeOverrides.set(`${baseSha}:${prIds.join(",")}`, treeSha);
   }
@@ -124,7 +118,7 @@ export class InMemoryGitProvider implements GitProvider {
     const overrideKey = `${baseSha}:${prIds.join(",")}`;
     const overridden = this.treeOverrides.get(overrideKey);
     if (overridden !== undefined) {
-      return { ok: true, branch, combinedTreeSha: overridden };
+      return { ok: true, branch, combinedTreeSha: overridden, headSha: `head-${overridden.slice(0, 12)}` };
     }
 
     const treeParts: string[] = [baseSha];
@@ -137,7 +131,7 @@ export class InMemoryGitProvider implements GitProvider {
       .digest("hex")
       .slice(0, 40);
 
-    return { ok: true, branch, combinedTreeSha };
+    return { ok: true, branch, combinedTreeSha, headSha: `head-${combinedTreeSha.slice(0, 12)}` };
   }
 
   public async mergeBatch(targetBranch: string, batch: Batch): Promise<void> {
@@ -247,6 +241,7 @@ export class InMemoryStateStore implements StateStore {
   private readonly batches = new Map<string, Batch>();
   private readonly treeCache = new Map<string, TreeCacheEntry>();
   private readonly lockManager = new InMemoryLockManager();
+  private runtimeSnapshot: EngineRuntimeSnapshot | null = null;
   private readonly clock: () => number;
 
   constructor(clock: () => number = Date.now) {
@@ -314,6 +309,16 @@ export class InMemoryStateStore implements StateStore {
 
   public async releaseLock(prId: string, owner: string): Promise<void> {
     this.lockManager.release(prId, owner);
+  }
+
+  public async getRuntimeSnapshot(): Promise<EngineRuntimeSnapshot | null> {
+    return this.runtimeSnapshot
+      ? (JSON.parse(JSON.stringify(this.runtimeSnapshot)) as EngineRuntimeSnapshot)
+      : null;
+  }
+
+  public async saveRuntimeSnapshot(snapshot: EngineRuntimeSnapshot): Promise<void> {
+    this.runtimeSnapshot = JSON.parse(JSON.stringify(snapshot)) as EngineRuntimeSnapshot;
   }
 }
 

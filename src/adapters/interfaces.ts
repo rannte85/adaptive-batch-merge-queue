@@ -1,6 +1,7 @@
 import type {
   Batch,
   CiResult,
+  EngineRuntimeSnapshot,
   PrLifecycleState,
   PrStateRecord,
   PullRequest,
@@ -9,7 +10,7 @@ import type {
 } from "../types.js";
 
 export type IntegrationBranchOutcome =
-  | { ok: true; branch: string; combinedTreeSha: string }
+  | { ok: true; branch: string; combinedTreeSha: string; headSha?: string | undefined }
   | { ok: false; conflictPrId: string; reason: string };
 
 export interface GitProvider {
@@ -38,6 +39,8 @@ export interface StateStore {
   setCachedTreeResult(cacheKey: string, entry: TreeCacheEntry): Promise<void>;
   acquireLock(prId: string, owner: string, ttlMs: number): Promise<boolean>;
   releaseLock(prId: string, owner: string): Promise<void>;
+  getRuntimeSnapshot?(): Promise<EngineRuntimeSnapshot | null>;
+  saveRuntimeSnapshot?(snapshot: EngineRuntimeSnapshot): Promise<void>;
 }
 
 export interface RepairDispatcher {
