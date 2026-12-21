@@ -1,0 +1,19 @@
+{
+  "targetBranch": "main",
+  "maxBatchSize": 6,
+  "minBatchSize": 1,
+  "mergeMode": "hybrid",
+  "approvalPolicy": "human_only",
+  "maxRetriesPerPr": 2,
+  "flakyRetryLimit": 1,
+  "treeCacheTtlMs": 86400000,
+  "lockTtlMs": 600000,
+  "cancelStaleBatches": true,
+  "inferSingleCulpritWhenSiblingPasses": true,
+  "requiredCheckNames": [
+    "ci/merge-group-verify"
+  ],
+  "manualWorkflowJobNames": [
+    "manual/debug-check-do-not-protect"
+  ]
+}

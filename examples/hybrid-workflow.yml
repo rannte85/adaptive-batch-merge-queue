@@ -1,0 +1,43 @@
+name: Hybrid Merge Queue Verification
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  # Authoritative check protected on `main` (NEVER share this name with manual jobs!)
+  verify-merge-group:
+    name: ci/merge-group-verify
+    if: github.event_name == 'merge_group' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute tree SHA cache key
+        id: tree
+        run: |
+          TREE_SHA=$(git rev-parse HEAD^{tree})
+          echo "sha=${TREE_SHA}" >> "$GITHUB_OUTPUT"
+      - name: Restore identical-tree CI pass marker
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: .ci-tree-passed
+          key: tree-pass-${{ github.base_ref || 'main' }}-${{ steps.tree.outputs.sha }}-${{ hashFiles('**/package-lock.json') }}
+      - name: Run full test suite (skipped on exact tree hit)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          npm ci
+          npm test
+          echo "passed" > .ci-tree-passed
+
+  # Completely distinct job name so manual runs can NEVER bypass branch protection
+  manual-debug-only:
+    name: manual/debug-check-do-not-protect
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "Manual diagnostic run — intentionally separate from required checks"
