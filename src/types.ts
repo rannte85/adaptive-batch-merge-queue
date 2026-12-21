@@ -35,6 +35,8 @@ export interface QueueConfig {
   cancelStaleBatches: boolean;
   inferSingleCulpritWhenSiblingPasses: boolean;
   requiredCheckNames: string[];
+  entryRequiredChecks?: string[] | undefined;
+  batchRequiredChecks?: string[] | undefined;
   manualWorkflowJobNames: string[];
 }
 
@@ -59,6 +61,12 @@ export function createQueueConfig(overrides: Partial<QueueConfig> = {}): QueueCo
     ...DEFAULT_QUEUE_CONFIG,
     ...overrides,
     requiredCheckNames: [...(overrides.requiredCheckNames ?? DEFAULT_QUEUE_CONFIG.requiredCheckNames)],
+    ...(overrides.entryRequiredChecks !== undefined
+      ? { entryRequiredChecks: [...overrides.entryRequiredChecks] }
+      : {}),
+    ...(overrides.batchRequiredChecks !== undefined
+      ? { batchRequiredChecks: [...overrides.batchRequiredChecks] }
+      : {}),
     manualWorkflowJobNames: [...(overrides.manualWorkflowJobNames ?? DEFAULT_QUEUE_CONFIG.manualWorkflowJobNames)],
   };
   if (!Number.isInteger(cfg.maxBatchSize) || cfg.maxBatchSize < 1) {
@@ -76,6 +84,32 @@ export function createQueueConfig(overrides: Partial<QueueConfig> = {}): QueueCo
     throw new RangeError(`flakyRetryLimit must be >= 0 (received ${String(cfg.flakyRetryLimit)})`);
   }
   return cfg;
+}
+
+/**
+ * Resolves the status checks required on an individual PR before it can enter the merge queue.
+ * - If `config.entryRequiredChecks` is explicitly set (including `[]` to skip per-PR heavy CI), returns it.
+ * - Otherwise falls back to `config.requiredCheckNames` for backward compatibility.
+ */
+export function resolveEntryRequiredChecks(
+  config: Pick<QueueConfig, "requiredCheckNames" | "entryRequiredChecks">,
+): string[] {
+  return config.entryRequiredChecks !== undefined
+    ? [...config.entryRequiredChecks]
+    : [...config.requiredCheckNames];
+}
+
+/**
+ * Resolves the status checks required for a speculative integration batch (`mq/tmp-batch-*`) to pass.
+ * - If `config.batchRequiredChecks` is explicitly set, returns it.
+ * - Otherwise falls back to `config.requiredCheckNames` for backward compatibility.
+ */
+export function resolveBatchRequiredChecks(
+  config: Pick<QueueConfig, "requiredCheckNames" | "batchRequiredChecks">,
+): string[] {
+  return config.batchRequiredChecks !== undefined
+    ? [...config.batchRequiredChecks]
+    : [...config.requiredCheckNames];
 }
 
 export interface PullRequest {

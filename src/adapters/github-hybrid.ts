@@ -32,9 +32,83 @@ export interface CheckMirrorPayload {
   combinedTreeSha: string;
 }
 
+export interface PinnedRequiredCheck {
+  context: string;
+  appId: number | null;
+  source: "branch_protection" | "ruleset";
+}
+
+export interface BranchProtectionSnapshot {
+  protected: boolean;
+  enforceAdmins: boolean;
+  strict: boolean;
+  checks: PinnedRequiredCheck[];
+}
+
+export interface BranchProtectionPreflight extends BranchProtectionSnapshot {
+  conflictingPinnedChecks: PinnedRequiredCheck[];
+  hasSquashMirrorConflict: boolean;
+  recommendedStrategy: StandaloneMergeStrategy;
+  warnings: string[];
+}
+
+export const GITHUB_ACTIONS_APP_ID = 15368;
+
+export function evaluateBranchProtectionPreflight(
+  snapshot: BranchProtectionSnapshot,
+  options: {
+    mergeMode: "standalone" | "hybrid";
+    standaloneMergeStrategy: StandaloneMergeStrategy;
+    queueAppId?: number | null | undefined;
+  },
+): BranchProtectionPreflight {
+  const queueAppId = options.queueAppId ?? null;
+  const conflictingPinnedChecks = snapshot.checks.filter(
+    (chk) => chk.appId !== null && (queueAppId === null || chk.appId !== queueAppId),
+  );
+
+  const hasSquashMirrorConflict =
+    options.mergeMode === "standalone" &&
+    options.standaloneMergeStrategy === "squash_with_check_mirror" &&
+    conflictingPinnedChecks.length > 0;
+
+  const warnings: string[] = [];
+  if (hasSquashMirrorConflict) {
+    const formatted = conflictingPinnedChecks
+      .map((c) =>
+        c.appId === GITHUB_ACTIONS_APP_ID
+          ? `${c.context} (app_id=${String(c.appId)} [GitHub Actions])`
+          : `${c.context} (app_id=${String(c.appId)})`,
+      )
+      .join(", ");
+    warnings.push(
+      `Target branch pins required status checks to specific GitHub App IDs: [${formatted}]` +
+        (snapshot.enforceAdmins ? " with enforce_admins=true." : ".") +
+        ` GitHub will reject mirrored Check Runs from a different App ID and all POST /statuses fallbacks during PUT /pulls/{n}/merge (HTTP 405). ` +
+        `Remediation: (1) switch standaloneMergeStrategy to "fast_forward_train" so the batch commit verified directly by app_id=${String(conflictingPinnedChecks[0]?.appId)} is fast-forwarded onto the target branch, OR ` +
+        `(2) set the expected check source in GitHub Branch Protection / Rulesets to "Any source" (app_id=null) or your Queue Engine App ID.`,
+    );
+  }
+
+  return {
+    ...snapshot,
+    conflictingPinnedChecks,
+    hasSquashMirrorConflict,
+    recommendedStrategy: hasSquashMirrorConflict
+      ? "fast_forward_train"
+      : options.standaloneMergeStrategy,
+    warnings,
+  };
+}
+
 export interface GitHubClient {
   getPullRequest(owner: string, repo: string, number: number): Promise<PullRequest>;
   listOpenPullRequests?(owner: string, repo: string, targetBranch: string): Promise<PullRequest[]>;
+  inspectBranchProtection?(
+    owner: string,
+    repo: string,
+    branch: string,
+  ): Promise<BranchProtectionSnapshot>;
   getBranchSha(owner: string, repo: string, branch: string): Promise<string>;
   enqueuePullRequestInMergeQueue(pullRequestNodeId: string): Promise<void>;
   deleteRef(owner: string, repo: string, ref: string): Promise<void>;
@@ -90,6 +164,7 @@ export interface GitHubHybridAdapterOptions {
   pullRequestMergeMethod?: PullRequestMergeMethod | undefined;
   mirrorRequiredChecksToPrHead?: boolean | undefined;
   requiredCheckNames?: readonly string[] | undefined;
+  batchRequiredChecks?: readonly string[] | undefined;
   autoUpdateBranchOnStrict405?: boolean | undefined;
 }
 
@@ -112,8 +187,28 @@ export class GitHubHybridGitProvider implements GitProvider {
     this.standaloneMergeStrategy = options.standaloneMergeStrategy ?? "squash_with_check_mirror";
     this.pullRequestMergeMethod = options.pullRequestMergeMethod ?? "squash";
     this.mirrorRequiredChecksToPrHead = options.mirrorRequiredChecksToPrHead ?? true;
-    this.requiredCheckNames = options.requiredCheckNames ?? [];
+    this.requiredCheckNames = options.batchRequiredChecks ?? options.requiredCheckNames ?? [];
     this.autoUpdateBranchOnStrict405 = options.autoUpdateBranchOnStrict405 ?? true;
+  }
+
+  public async preflightBranchProtection(options: {
+    targetBranch: string;
+    mergeMode: "standalone" | "hybrid";
+    queueAppId?: number | null | undefined;
+  }): Promise<BranchProtectionPreflight | null> {
+    if (!this.client.inspectBranchProtection) {
+      return null;
+    }
+    const snapshot = await this.client.inspectBranchProtection(
+      this.owner,
+      this.repo,
+      options.targetBranch,
+    );
+    return evaluateBranchProtectionPreflight(snapshot, {
+      mergeMode: options.mergeMode,
+      standaloneMergeStrategy: this.standaloneMergeStrategy,
+      queueAppId: options.queueAppId,
+    });
   }
 
   private resolveIdentity(prId: string): GitHubPrIdentity {
@@ -306,6 +401,7 @@ export interface FetchGitHubClientOptions {
   graphqlUrl?: string | undefined;
   getInstallationToken: () => Promise<string>;
   requiredCheckNames?: readonly string[] | undefined;
+  entryRequiredChecks?: readonly string[] | undefined;
   requiredLabel?: string | undefined;
   fallbackToCommitStatusOnCheckMirror403?: boolean | undefined;
   branchPrefix?: string | undefined;
@@ -366,9 +462,13 @@ function evaluateCheckReadiness(
   requiredCheckNames: readonly string[],
   checkRuns: readonly GitHubCheckRunDto[],
   statuses: readonly GitHubStatusDto[],
+  allowZeroChecksWhenEmpty = false,
 ): boolean {
   if (isDraft) {
     return false;
+  }
+  if (requiredCheckNames.length === 0 && allowZeroChecksWhenEmpty) {
+    return true;
   }
   const byName = new Map<string, string>();
   for (const st of statuses) {
@@ -455,7 +555,8 @@ export class FetchGitHubClient implements GitHubClient {
   private readonly apiBaseUrl: string;
   private readonly graphqlUrl: string;
   private readonly getInstallationToken: () => Promise<string>;
-  private readonly requiredCheckNames: readonly string[];
+  private readonly entryCheckNames: readonly string[];
+  private readonly explicitEmptyEntryChecks: boolean;
   private readonly requiredLabel: string | undefined;
   private readonly fallbackToCommitStatus: boolean;
   private readonly branchPrefix: string;
@@ -469,7 +570,13 @@ export class FetchGitHubClient implements GitHubClient {
     this.apiBaseUrl = (options.apiBaseUrl ?? "https://api.github.com").replace(/\/+$/, "");
     this.graphqlUrl = options.graphqlUrl ?? `${this.apiBaseUrl}/graphql`;
     this.getInstallationToken = options.getInstallationToken;
-    this.requiredCheckNames = options.requiredCheckNames ?? [];
+    if (options.entryRequiredChecks !== undefined) {
+      this.entryCheckNames = options.entryRequiredChecks;
+      this.explicitEmptyEntryChecks = options.entryRequiredChecks.length === 0;
+    } else {
+      this.entryCheckNames = options.requiredCheckNames ?? [];
+      this.explicitEmptyEntryChecks = false;
+    }
     this.requiredLabel = options.requiredLabel;
     this.fallbackToCommitStatus = options.fallbackToCommitStatusOnCheckMirror403 ?? true;
     this.branchPrefix = (options.branchPrefix ?? "mq/tmp-batch").replace(/\/+$/, "");
@@ -582,9 +689,10 @@ export class FetchGitHubClient implements GitHubClient {
 
     const requiredChecksPassed = evaluateCheckReadiness(
       Boolean(data.draft),
-      this.requiredCheckNames,
+      this.entryCheckNames,
       checkRuns,
       statuses,
+      this.explicitEmptyEntryChecks,
     );
     const { humanApproved, botApproved } = evaluateReviewApprovals(reviews);
 
@@ -618,6 +726,113 @@ export class FetchGitHubClient implements GitHubClient {
     }
     const data = (await res.json()) as { object: { sha: string } };
     return data.object.sha;
+  }
+
+  public async inspectBranchProtection(
+    owner: string,
+    repo: string,
+    branch: string,
+  ): Promise<BranchProtectionSnapshot> {
+    const hdrs = await this.headers();
+    const encOwner = encodeURIComponent(owner);
+    const encRepo = encodeURIComponent(repo);
+    const encodedBranch = branch
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+
+    let isProtected = false;
+    let enforceAdmins = false;
+    let strict = false;
+    const checks: PinnedRequiredCheck[] = [];
+    const seen = new Set<string>();
+
+    const protRes = await this.fetchImpl(
+      `${this.apiBaseUrl}/repos/${encOwner}/${encRepo}/branches/${encodedBranch}/protection`,
+      { headers: hdrs },
+    );
+
+    if (protRes.ok) {
+      isProtected = true;
+      const prot = (await protRes.json()) as {
+        enforce_admins?: { enabled?: boolean };
+        required_status_checks?: {
+          strict?: boolean;
+          contexts?: string[];
+          checks?: Array<{ context: string; app_id?: number | null }>;
+        } | null;
+      };
+      enforceAdmins = Boolean(prot.enforce_admins?.enabled);
+      strict = Boolean(prot.required_status_checks?.strict);
+
+      for (const item of prot.required_status_checks?.checks ?? []) {
+        const appId = item.app_id ?? null;
+        const key = `${item.context.trim().toLowerCase()}::${String(appId)}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          checks.push({
+            context: item.context,
+            appId,
+            source: "branch_protection",
+          });
+        }
+      }
+      if ((prot.required_status_checks?.checks ?? []).length === 0) {
+        for (const ctx of prot.required_status_checks?.contexts ?? []) {
+          const key = `${ctx.trim().toLowerCase()}::null`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            checks.push({
+              context: ctx,
+              appId: null,
+              source: "branch_protection",
+            });
+          }
+        }
+      }
+    }
+
+    const rulesRes = await this.fetchImpl(
+      `${this.apiBaseUrl}/repos/${encOwner}/${encRepo}/rules/branches/${encodedBranch}`,
+      { headers: hdrs },
+    );
+    if (rulesRes.ok) {
+      const rules = (await rulesRes.json()) as Array<{
+        type?: string;
+        parameters?: {
+          strict_required_status_checks_policy?: boolean;
+          required_status_checks?: Array<{ context: string; integration_id?: number | null }>;
+        };
+      }>;
+      for (const rule of rules) {
+        if (rule.type !== "required_status_checks") {
+          continue;
+        }
+        isProtected = true;
+        if (rule.parameters?.strict_required_status_checks_policy) {
+          strict = true;
+        }
+        for (const item of rule.parameters?.required_status_checks ?? []) {
+          const appId = item.integration_id ?? null;
+          const key = `${item.context.trim().toLowerCase()}::${String(appId)}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            checks.push({
+              context: item.context,
+              appId,
+              source: "ruleset",
+            });
+          }
+        }
+      }
+    }
+
+    return {
+      protected: isProtected,
+      enforceAdmins,
+      strict,
+      checks,
+    };
   }
 
   private async defaultCreateIntegrationBranch(

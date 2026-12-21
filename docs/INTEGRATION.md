@@ -28,10 +28,29 @@ If CI only ran on the combined speculative batch branch `mq/tmp-batch-*` (whose 
 ### Strategy A: `squash_with_check_mirror` (Default — Preserves Per-PR Squash Commits)
 
 1. **Batch Verification**: `mq/tmp-batch-*` combines `[PR #1, PR #2, ...]` atop `main` and passes `GitHubActionsCiProvider` (or hits an identical-tree `SqliteStateStore` cache entry).
-2. **Check-Run Mirroring onto `pr.headSha`**: Before calling `PUT /pulls/{number}/merge`, `FetchGitHubClient.mirrorChecksToCommit()` posts a completed `"success"` Check Run (`POST /repos/{owner}/{repo}/check-runs`) for each `requiredCheckNames` entry onto `pr.headSha`, recording the exact `batchId`, `integrationBranch`, and `combinedTreeSha` in the check output summary.
-   - *Important*: In GitHub's Branch Protection / Ruleset UI for `main`, configure each required check's expected source to **Queue Engine App** (or **"Any source"**) so mirrored check runs satisfy the gate when per-PR heavy CI is skipped.
-   - If running with a fine-grained token that receives `403` on `POST /check-runs`, `FetchGitHubClient` automatically falls back to `POST /repos/{owner}/{repo}/statuses/{sha}` (`fallbackToCommitStatusOnCheckMirror403: true`).
+2. **Check-Run Mirroring onto `pr.headSha`**: Before calling `PUT /pulls/{number}/merge`, `FetchGitHubClient.mirrorChecksToCommit()` posts a completed `"success"` Check Run (`POST /repos/{owner}/{repo}/check-runs`) for each `batchRequiredChecks` entry onto `pr.headSha`, recording the exact `batchId`, `integrationBranch`, and `combinedTreeSha` in the check output summary.
+   - **CRITICAL — Pinned `app_id` Detection (e.g. GitHub Actions `app_id = 15368`)**:
+     If your Branch Protection or Ruleset pins a required check specifically to **GitHub Actions (`app_id = 15368`)** rather than **"Any source"** (`app_id = null`) or your **Queue Engine App**, GitHub rejects *both* `POST /statuses/{sha}` fallbacks (`app_id = null`) and Check Runs created by any other GitHub App ID (`app_id != 15368`), returning **`HTTP 405`** on `PUT /pulls/{number}/merge`.
+     `mq tick` / `GitHubHybridGitProvider.preflightBranchProtection()` automatically queries `/branches/{branch}/protection` and `/rules/branches/{branch}` before running, detects pinned `app_id` conflicts, and prints an actionable `[mq:preflight:WARN]` warning recommending either:
+     1) Switching `--strategy fast_forward_train` (so `mq/tmp-batch-*`, where GitHub Actions `app_id = 15368` ran directly, is fast-forwarded onto `main`), **or**
+     2) Changing the required check's expected source in GitHub Branch Protection / Rulesets to **"Any source"** (`app_id = null`) or your **Queue Engine App**.
 3. **Automatic `strict: true` (`405`) Recovery**: When `strict: true` rejects PR #2+ after PR #1 advances `main`, `GitHubHybridGitProvider` automatically calls `PUT /pulls/{number}/update-branch`, mirrors the verified batch check onto the newly rebased/updated `head.sha` (whose combined tree with PR #1 was already verified in `mq/tmp-batch-*`), and completes the Squash merge.
+
+### Separating `entryRequiredChecks` from `batchRequiredChecks` (Skip Per-PR Heavy E2E)
+
+To eliminate duplicate CI spend completely—running lightweight lint (or zero CI) on individual PR pushes and running heavy test suites **once per batch** on `mq/tmp-batch-*`—split `entryRequiredChecks` and `batchRequiredChecks` in `QueueConfig` (or via `--entry-checks` and `--batch-checks` CLI flags):
+
+```json
+{
+  "targetBranch": "main",
+  "entryRequiredChecks": [],
+  "batchRequiredChecks": ["test", "release-gate-tests", "mobile-tests"],
+  "requiredCheckNames": ["test", "release-gate-tests", "mobile-tests"]
+}
+```
+
+- **`entryRequiredChecks`**: Evaluated on `pr.headSha` before a PR enters `ENQUEUED`. Pass `[]` (CLI: `--entry-checks ""`) to allow non-draft PRs into the queue without waiting for per-PR CI, or `["ci/lint"]` for a fast syntax gate. When omitted, falls back to `requiredCheckNames`.
+- **`batchRequiredChecks`**: Evaluated by `GitHubActionsCiProvider` on `mq/tmp-batch-*` (and mirrored onto `pr.headSha` under `squash_with_check_mirror`). When omitted, falls back to `requiredCheckNames`.
 
 ### Strategy B: `fast_forward_train` (Zero Check Mirroring — Single Atomic Ref Fast-Forward)
 

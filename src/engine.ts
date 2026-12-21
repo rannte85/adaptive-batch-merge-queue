@@ -13,18 +13,20 @@ import { MetricsTracker } from "./metrics.js";
 import { evaluateReadiness, selectNextBatch, sortCandidates, type CandidateItem } from "./planner.js";
 import { assertTransition } from "./state-machine.js";
 import { buildTreeCacheKey, lookupTreeCache, recordTreePass } from "./tree-cache.js";
-import type {
-  Batch,
-  CiResult,
-  EngineRuntimeSnapshot,
-  IncomingEvent,
-  PersistedBatchBisectMeta,
-  PersistedBisectionUnit,
-  PrLifecycleState,
-  PrStateRecord,
-  QueueConfig,
-  QueueMetrics,
-  TickSummary,
+import {
+  resolveBatchRequiredChecks,
+  resolveEntryRequiredChecks,
+  type Batch,
+  type CiResult,
+  type EngineRuntimeSnapshot,
+  type IncomingEvent,
+  type PersistedBatchBisectMeta,
+  type PersistedBisectionUnit,
+  type PrLifecycleState,
+  type PrStateRecord,
+  type QueueConfig,
+  type QueueMetrics,
+  type TickSummary,
 } from "./types.js";
 
 export interface EngineDependencies {
@@ -57,7 +59,12 @@ export class QueueEngine {
   private readonly batchToBisectMeta = new Map<string, PersistedBatchBisectMeta>();
 
   constructor(deps: EngineDependencies) {
-    validateCheckNames(deps.config.requiredCheckNames, deps.config.manualWorkflowJobNames);
+    const allProtectedChecks = [
+      ...deps.config.requiredCheckNames,
+      ...resolveEntryRequiredChecks(deps.config),
+      ...resolveBatchRequiredChecks(deps.config),
+    ];
+    validateCheckNames(allProtectedChecks, deps.config.manualWorkflowJobNames);
     if (
       deps.config.maxBatchSize < 1 ||
       deps.config.minBatchSize < 1 ||

@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  CheckNameCollisionError,
   CiPendingError,
   ControllableClock,
   FetchGitHubClient,
+  GITHUB_ACTIONS_APP_ID,
   GitHubActionsCiProvider,
   GitHubHybridGitProvider,
   InMemoryCiProvider,
@@ -12,6 +14,9 @@ import {
   SqliteStateStore,
   createQueueConfig,
   createReadOnlyFetchGuard,
+  evaluateBranchProtectionPreflight,
+  resolveBatchRequiredChecks,
+  resolveEntryRequiredChecks,
   type DryRunRecorder,
 } from "../src/index.js";
 
@@ -445,5 +450,173 @@ describe("Production GitHub Adapters & Branch-Protection SHA Mismatch Solutions"
     } finally {
       store.close();
     }
+  });
+
+  it("separates entryRequiredChecks ([], or lightweight lint) from batchRequiredChecks while preserving requiredCheckNames fallback", async () => {
+    // 1. Backward compatibility when entryRequiredChecks / batchRequiredChecks are omitted
+    const legacyCfg = createQueueConfig({ requiredCheckNames: ["ci/all"] });
+    expect(resolveEntryRequiredChecks(legacyCfg)).toEqual(["ci/all"]);
+    expect(resolveBatchRequiredChecks(legacyCfg)).toEqual(["ci/all"]);
+
+    // 2. Explicit split: entryRequiredChecks: [] (skip heavy CI per PR) vs batchRequiredChecks: ["test", "e2e"]
+    const splitCfg = createQueueConfig({
+      requiredCheckNames: ["test", "e2e"],
+      entryRequiredChecks: [],
+      batchRequiredChecks: ["test", "e2e"],
+      manualWorkflowJobNames: ["manual/diag"],
+    });
+    expect(resolveEntryRequiredChecks(splitCfg)).toEqual([]);
+    expect(resolveBatchRequiredChecks(splitCfg)).toEqual(["test", "e2e"]);
+
+    // Collision guard checks both entryRequiredChecks and batchRequiredChecks
+    expect(
+      () =>
+        new QueueEngine({
+          config: createQueueConfig({
+            requiredCheckNames: [],
+            entryRequiredChecks: ["ci/fast-lint"],
+            batchRequiredChecks: ["ci/heavy-e2e"],
+            manualWorkflowJobNames: ["CI/HEAVY-E2E"],
+          }),
+          envFingerprint: "fp",
+          git: new GitHubHybridGitProvider({
+            owner: "acme",
+            repo: "split",
+            client: new FetchGitHubClient({ getInstallationToken: async () => "t" }),
+          }),
+          ci: new InMemoryCiProvider(),
+          store: new SqliteStateStore({ dbPath: ":memory:" }),
+          repair: new InMemoryRepairDispatcher(),
+          notifier: new InMemoryNotifier(),
+        }),
+    ).toThrow(CheckNameCollisionError);
+
+    // 3. PR with ZERO check runs on head.sha passes entry gate when entryRequiredChecks: []
+    const mockZeroChecksFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/pulls/42")) {
+        return new Response(
+          JSON.stringify({
+            number: 42,
+            node_id: "PR_42",
+            draft: false,
+            mergeable: true,
+            updated_at: "2026-01-01T00:42:00Z",
+            head: { ref: "feat/no-per-pr-ci", sha: "sha-42" },
+            base: { sha: "base-main" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/git/commits/")) {
+        return new Response(JSON.stringify({ tree: { sha: "tree-42" } }), { status: 200 });
+      }
+      if (url.includes("/check-runs")) {
+        return new Response(JSON.stringify({ check_runs: [] }), { status: 200 });
+      }
+      if (url.includes("/status")) {
+        return new Response(JSON.stringify({ statuses: [] }), { status: 200 });
+      }
+      if (url.includes("/reviews")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    }) as typeof fetch;
+
+    const emptyEntryClient = new FetchGitHubClient({
+      getInstallationToken: async () => "tok",
+      requiredCheckNames: ["test", "e2e"],
+      entryRequiredChecks: [],
+      fetchImpl: mockZeroChecksFetch,
+    });
+    const pr42 = await emptyEntryClient.getPullRequest("acme", "split", 42);
+    expect(pr42.requiredChecksPassed).toBe(true);
+
+    // Conversely, with lightweight entryRequiredChecks: ["ci/lint"], 0 check runs is rejected
+    const lintEntryClient = new FetchGitHubClient({
+      getInstallationToken: async () => "tok",
+      entryRequiredChecks: ["ci/lint"],
+      fetchImpl: mockZeroChecksFetch,
+    });
+    const pr42Blocked = await lintEntryClient.getPullRequest("acme", "split", 42);
+    expect(pr42Blocked.requiredChecksPassed).toBe(false);
+  });
+
+  it("detects pinned app_id=15368 (GitHub Actions) on branch protection and warns on squash_with_check_mirror conflict", async () => {
+    const mockProtectionFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/branches/main/protection")) {
+        return new Response(
+          JSON.stringify({
+            enforce_admins: { enabled: true },
+            required_status_checks: {
+              strict: false,
+              contexts: ["test", "release-gate-tests", "mobile-tests"],
+              checks: [
+                { context: "test", app_id: GITHUB_ACTIONS_APP_ID },
+                { context: "release-gate-tests", app_id: GITHUB_ACTIONS_APP_ID },
+                { context: "mobile-tests", app_id: GITHUB_ACTIONS_APP_ID },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/rules/branches/main")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    }) as typeof fetch;
+
+    const client = new FetchGitHubClient({
+      getInstallationToken: async () => "tok",
+      fetchImpl: mockProtectionFetch,
+    });
+
+    const gitSquash = new GitHubHybridGitProvider({
+      owner: "acme",
+      repo: "pinned-actions",
+      client,
+      standaloneMergeStrategy: "squash_with_check_mirror",
+    });
+
+    const preflightConflict = await gitSquash.preflightBranchProtection({
+      targetBranch: "main",
+      mergeMode: "standalone",
+      queueAppId: null,
+    });
+
+    expect(preflightConflict).not.toBeNull();
+    expect(preflightConflict!.protected).toBe(true);
+    expect(preflightConflict!.enforceAdmins).toBe(true);
+    expect(preflightConflict!.hasSquashMirrorConflict).toBe(true);
+    expect(preflightConflict!.conflictingPinnedChecks).toHaveLength(3);
+    expect(preflightConflict!.recommendedStrategy).toBe("fast_forward_train");
+    expect(preflightConflict!.warnings[0]).toContain("app_id=15368 [GitHub Actions]");
+    expect(preflightConflict!.warnings[0]).toContain("fast_forward_train");
+
+    // When strategy is fast_forward_train (or app_id matches queueAppId), no conflict exists
+    const noConflict = evaluateBranchProtectionPreflight(preflightConflict!, {
+      mergeMode: "standalone",
+      standaloneMergeStrategy: "fast_forward_train",
+      queueAppId: null,
+    });
+    expect(noConflict.hasSquashMirrorConflict).toBe(false);
+    expect(noConflict.warnings).toHaveLength(0);
+
+    const matchingApp = evaluateBranchProtectionPreflight(
+      {
+        protected: true,
+        enforceAdmins: true,
+        strict: true,
+        checks: [{ context: "ci/queue-gate", appId: 98765, source: "branch_protection" }],
+      },
+      {
+        mergeMode: "standalone",
+        standaloneMergeStrategy: "squash_with_check_mirror",
+        queueAppId: 98765,
+      },
+    );
+    expect(matchingApp.hasSquashMirrorConflict).toBe(false);
   });
 });

@@ -21,6 +21,8 @@ import { QueueEngine } from "./engine.js";
 import { evaluateReadiness } from "./planner.js";
 import {
   createQueueConfig,
+  resolveBatchRequiredChecks,
+  resolveEntryRequiredChecks,
   type Batch,
   type CiResult,
   type PullRequest,
@@ -189,7 +191,7 @@ function resolveGitHubToken(allowGhCli: boolean): string {
 
 function printHelp(): void {
   console.log(`
-adaptive-batch-merge-queue (mq) v0.2.0
+adaptive-batch-merge-queue (mq) v0.2.1
 
 Usage:
   mq tick   --repo <owner/repo> [options]
@@ -205,7 +207,10 @@ Options:
   --strategy <name>          Standalone merge strategy: squash_with_check_mirror | fast_forward_train
   --merge-method <method>    PR merge method: squash | merge | rebase (default: squash)
   --approval <policy>        Approval policy: standard | human_only | checks_only
-  --required-checks <csv>    Comma-separated required check names (use "" for all present checks)
+  --required-checks <csv>    Fallback required check names when entry/batch checks are omitted
+  --entry-checks <csv>       PR queue entry required checks (pass "" for [] to skip per-PR heavy CI)
+  --batch-checks <csv>       Speculative batch (mq/tmp-batch-*) required checks
+  --queue-app-id <id>        GitHub App ID of this Queue Engine (for app_id branch-protection preflight)
   --label <label>            Only ingest open PRs carrying this opt-in label (e.g. mq:ready)
   --env-fingerprint <value>  Environment / lockfile fingerprint (default: default-env)
   --api-url <url>            GitHub REST API base URL (default: https://api.github.com)
@@ -231,6 +236,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       "merge-method": { type: "string" },
       approval: { type: "string" },
       "required-checks": { type: "string" },
+      "entry-checks": { type: "string" },
+      "batch-checks": { type: "string" },
+      "queue-app-id": { type: "string" },
       label: { type: "string" },
       "env-fingerprint": { type: "string" },
       "api-url": { type: "string" },
@@ -305,13 +313,21 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     fileConfig = JSON.parse(readFileSync(cfgPath, "utf8")) as Partial<QueueConfig>;
   }
 
-  const requiredChecksOverride =
-    opts["required-checks"] !== undefined
-      ? opts["required-checks"]
+  const parseCsvFlag = (raw: string | undefined): string[] | undefined =>
+    raw !== undefined
+      ? raw
           .split(",")
           .map((s) => s.trim())
           .filter((s) => s.length > 0)
       : undefined;
+
+  const requiredChecksOverride = parseCsvFlag(opts["required-checks"]);
+  const entryChecksOverride = parseCsvFlag(opts["entry-checks"]);
+  const batchChecksOverride = parseCsvFlag(opts["batch-checks"]);
+  const queueAppId =
+    opts["queue-app-id"] !== undefined && Number.isFinite(Number(opts["queue-app-id"]))
+      ? Number(opts["queue-app-id"])
+      : null;
 
   const config = createQueueConfig({
     ...fileConfig,
@@ -323,7 +339,12 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       ? { approvalPolicy: opts.approval }
       : {}),
     ...(requiredChecksOverride !== undefined ? { requiredCheckNames: requiredChecksOverride } : {}),
+    ...(entryChecksOverride !== undefined ? { entryRequiredChecks: entryChecksOverride } : {}),
+    ...(batchChecksOverride !== undefined ? { batchRequiredChecks: batchChecksOverride } : {}),
   });
+
+  const entryChecks = resolveEntryRequiredChecks(config);
+  const batchChecks = resolveBatchRequiredChecks(config);
 
   const strategy: StandaloneMergeStrategy =
     opts.strategy === "fast_forward_train" ? "fast_forward_train" : "squash_with_check_mirror";
@@ -346,6 +367,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     ...(opts["api-url"] ? { apiBaseUrl: opts["api-url"] } : {}),
     getInstallationToken: async () => token,
     requiredCheckNames: config.requiredCheckNames,
+    ...(config.entryRequiredChecks !== undefined ? { entryRequiredChecks: entryChecks } : {}),
     ...(opts.label ? { requiredLabel: opts.label } : {}),
     fetchImpl: transportFetch,
   });
@@ -357,6 +379,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     standaloneMergeStrategy: strategy,
     pullRequestMergeMethod: mergeMethod,
     requiredCheckNames: config.requiredCheckNames,
+    batchRequiredChecks: batchChecks,
   });
 
   const gitProvider: GitProvider = dryRun
@@ -370,7 +393,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         repo,
         ...(opts["api-url"] ? { apiBaseUrl: opts["api-url"] } : {}),
         getInstallationToken: async () => token,
-        requiredCheckNames: config.requiredCheckNames,
+        requiredCheckNames: batchChecks,
         fetchImpl: transportFetch,
       });
 
@@ -389,6 +412,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   });
 
   const executeSingleTick = async () => {
+    const preflight = await liveGitProvider.preflightBranchProtection({
+      targetBranch: config.targetBranch,
+      mergeMode: config.mergeMode,
+      queueAppId,
+    });
     const baseSha = await liveGitProvider.getTargetBaseSha(config.targetBranch);
     const openPrs = await liveGitProvider.listOpenPullRequests(config.targetBranch);
 
@@ -424,7 +452,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       mergeMode: config.mergeMode,
       standaloneStrategy: strategy,
       approvalPolicy: config.approvalPolicy,
-      requiredCheckNames: config.requiredCheckNames,
+      entryRequiredChecks: entryChecks,
+      batchRequiredChecks: batchChecks,
+      branchProtectionPreflight: preflight,
       openPullRequestsInspected: evaluatedPrs.length,
       pullRequests: evaluatedPrs,
       tickSummary: summary,
@@ -448,8 +478,25 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         `\n=== [mq ${dryRun ? "DRY-RUN " : ""}TICK] ${owner}/${repo}@${config.targetBranch} (base=${baseSha.slice(0, 10)}) ===`,
       );
       console.log(
-        `Mode: ${config.mergeMode} | Strategy: ${strategy} | Approval: ${config.approvalPolicy} | Required Checks: [${config.requiredCheckNames.join(", ")}]`,
+        `Mode: ${config.mergeMode} | Strategy: ${strategy} | Approval: ${config.approvalPolicy}`,
       );
+      console.log(
+        `Entry Checks: [${entryChecks.join(", ")}] | Batch Checks: [${batchChecks.join(", ")}]`,
+      );
+      if (preflight) {
+        const pinnedDesc =
+          preflight.checks.length > 0
+            ? preflight.checks
+                .map((c) => `${c.context}(app_id=${String(c.appId)})`)
+                .join(", ")
+            : "none";
+        console.log(
+          `Branch Protection: protected=${String(preflight.protected)}, enforceAdmins=${String(preflight.enforceAdmins)}, strict=${String(preflight.strict)}, checks=[${pinnedDesc}]`,
+        );
+        for (const warn of preflight.warnings) {
+          console.warn(`[mq:preflight:WARN] ${warn}`);
+        }
+      }
       console.log(`Open PRs inspected: ${String(evaluatedPrs.length)}`);
       if (evaluatedPrs.length > 0) {
         console.table(evaluatedPrs);
